@@ -1,0 +1,75 @@
+name: Organization Claude Implementation
+
+on:
+  workflow_call:
+    inputs:
+      max_turns:
+        description: Maximum Claude agent turns for the implementation
+        required: false
+        type: number
+        default: 200
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: Organization Claude Code OAuth token
+        required: true
+
+jobs:
+  implement:
+    # Use an ephemeral GitHub-hosted runner. Issue text and repository content are
+    # untrusted inputs and must not execute on organization-owned infrastructure.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+      checks: read
+
+    steps:
+      - name: Checkout complete repository history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Run Claude Code
+        id: claude
+        uses: anthropics/claude-code-action@1f291e1cfe0f5fc21db2aef19af844591600ade7 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_args: |
+            --max-turns ${{ inputs.max_turns }}
+            --append-system-prompt "Implement the requested issue completely. Follow repository instructions, use red/green testing, preserve unrelated work, and do not merge your own pull request."
+            --allowedTools "Read,Write,Edit,Glob,Grep,Bash(git fetch:*),Bash(git status:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git branch:*),Bash(dotnet restore:*),Bash(dotnet build:*),Bash(dotnet test:*),Bash(msbuild:*),Bash(nuget restore:*),Bash(npm ci:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm:*),Bash(yarn:*),Bash(pytest:*),Bash(cargo test:*),Bash(cargo check:*),Bash(go test:*),Bash(make:*),Bash(gh issue view:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh run view:*),Bash(gh run list:*)"
+            --disallowedTools "Bash(git push --force:*),Bash(git push --force-with-lease:*),Bash(git reset --hard:*),Bash(git clean:*),Bash(gh pr merge:*),Bash(gh repo delete:*),Bash(sudo:*),Bash(ssh:*),Bash(scp:*)"
+
+      - name: Open a draft pull request for completed issue work
+        if: >-
+          success() &&
+          steps.claude.outputs.branch_name != '' &&
+          github.event.issue.pull_request == null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_BRANCH: ${{ steps.claude.outputs.branch_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          existing_pr="$(gh pr list --head "${CLAUDE_BRANCH}" --state open --json number,url --jq '.[0].url // empty')"
+          if [ -n "${existing_pr}" ]; then
+            echo "Claude branch already has ${existing_pr}."
+            exit 0
+          fi
+
+          pr_url="$(gh pr create \
+            --draft \
+            --head "${CLAUDE_BRANCH}" \
+            --base "${BASE_BRANCH}" \
+            --title "${ISSUE_TITLE}" \
+            --body "Fixes #${ISSUE_NUMBER}.\n\nImplemented by Claude organization automation using red/green testing. This pull request is intentionally a draft and requires maintainer review before merge.")"
+
+          gh issue comment "${ISSUE_NUMBER}" --body "Claude opened ${pr_url}. It is a draft pending CI and maintainer review."
